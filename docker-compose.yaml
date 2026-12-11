@@ -4,7 +4,6 @@ services:
     container_name: clickhouse-server
     ports:
       - "8123:8123"
-      - "9000:9000"
     environment:
       CLICKHOUSE_DB: ${CLICKHOUSE_DB:-default}
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
@@ -28,91 +27,38 @@ services:
       retries: 20
     restart: unless-stopped
 
-  redis:
-    image: redis:7.2-bookworm
-    container_name: superset_cache
-    restart: unless-stopped
-    volumes:
-      - redis:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-
-  db:
-    image: postgres:16
-    container_name: superset_db
-    restart: unless-stopped
+  spark:
+    build:
+      context: ./pa_s3
+      args:
+        PA_S3_UID: ${PA_S3_UID:-1000}
+        PA_S3_GID: ${PA_S3_GID:-1000}
+    profiles: ["ml"]
+    user: "${PA_S3_UID:-1000}:${PA_S3_GID:-1000}"
     environment:
-      POSTGRES_DB: superset
-      POSTGRES_USER: superset
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-superset_pass}
+      HOME: /tmp
+      PYTHONPATH: /job
+      SPARK_LOCAL_IP: 127.0.0.1
+      SPARK_SUBMIT_OPTS: -Duser.home=/tmp
+      SPARK_USER: spark
     volumes:
-      - db_home:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U superset -d superset"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
-  superset-init:
-    image: apache/superset:GHA-superset-41228697851
-    container_name: superset_init
-    user: "root"
-    depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_started
-      clickhouse:
-        condition: service_healthy
-    environment:
-      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-super_secret_key_change_me_at_least_32_chars}
-      SQLALCHEMY_DATABASE_URI: postgresql+psycopg2://superset:${POSTGRES_PASSWORD:-superset_pass}@db:5432/superset
-      SUPERSET_CONFIG_PATH: /app/superset_home/superset_config.py
-    volumes:
-      - superset_home:/app/superset_home
+      - ./pa_s3:/job/pa_s3:ro
+      - ./artifacts/pa_s3/input:/input:ro
+      - ./artifacts/pa_s3/output:/output
+    mem_limit: 4g
+    cpus: 2.0
     command:
-      - /bin/sh
-      - -c
-      - |
-        cat << 'EOF' > /app/superset_home/superset_config.py
-        import os
-        ENABLE_PROXY_FIX = True
-        SQLALCHEMY_DATABASE_URI = os.getenv("SQLALCHEMY_DATABASE_URI")
-        SECRET_KEY = os.getenv("SUPERSET_SECRET_KEY")
-        EOF
-        uv pip install --python /app/.venv/bin/python psycopg2-binary clickhouse-connect && \
-        superset db upgrade && \
-        (superset fab create-admin --username admin --firstname Admin --lastname User --email admin@superset.com --password ${SUPERSET_ADMIN_PASSWORD:-admin} || true) && \
-        superset init
-
-  superset:
-    image: apache/superset:GHA-superset-41228697851
-    container_name: superset_app
-    user: "root"
-    restart: unless-stopped
-    ports:
-      - "8088:8088"
-    depends_on:
-      superset-init:
-        condition: service_completed_successfully
-      clickhouse:
-        condition: service_healthy
-    environment:
-      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-super_secret_key_change_me_at_least_32_chars}
-      SQLALCHEMY_DATABASE_URI: postgresql+psycopg2://superset:${POSTGRES_PASSWORD:-superset_pass}@db:5432/superset
-      SUPERSET_CONFIG_PATH: /app/superset_home/superset_config.py
-    volumes:
-      - superset_home:/app/superset_home
-    command:
-      - /bin/sh
-      - -c
-      - |
-        uv pip install --python /app/.venv/bin/python psycopg2-binary clickhouse-connect && /usr/bin/run-server.sh
-
-volumes:
-  superset_home:
-  db_home:
-  redis:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[2]
+      - --driver-memory
+      - 2g
+      - --conf
+      - spark.ui.enabled=false
+      - --conf
+      - spark.sql.shuffle.partitions=8
+      - /job/pa_s3/train.py
+      - --input
+      - /input
+      - --output
+      - /output

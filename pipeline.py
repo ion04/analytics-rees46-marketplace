@@ -3,13 +3,13 @@ ClickHouse: Medallion Architecture Pipeline (Bronze -> Silver -> Gold).
 
 Команды:
     python pipeline.py tables      # Создание БД и таблиц
-    python pipeline.py load        # CSV -> shop.events_raw (Bronze)
-    python pipeline.py silver      # Очистка, дедупликация, поиск ботов (Silver)
+    python pipeline.py load        # CSV → Bronze; materialized views → Silver и DLQ
+    python pipeline.py silver      # Справочник товаров и список аномальных пользователей
     python pipeline.py channels    # Построение витрины каналов (Gold)
     python pipeline.py spend       # Генерация синтетических расходов (Gold)
     python pipeline.py cohorts     # Построение витрины когорт (Gold)
-    python pipeline.py views       # Создание View для Superset
-    python pipeline.py             # Запуск всего пайплайна 
+    python pipeline.py views       # Создание аналитических представлений в gold
+    python pipeline.py             # Запуск всего пайплайна
 """
 import glob
 import os
@@ -27,6 +27,7 @@ SEED = int(os.getenv("SEED", "26"))
 
 _client = None
 
+
 def get_client():
     """Подключение создаётся при первом обращении."""
     global _client
@@ -41,69 +42,127 @@ def get_client():
     return _client
 
 
-# 1. DDL (Создание таблиц)
+# 1. Схема слоёв Bronze, Silver и Gold
 
 BRONZE_DDL = [
-    "CREATE DATABASE IF NOT EXISTS shop",
+    "CREATE DATABASE IF NOT EXISTS bronze",
     """
-     CREATE TABLE IF NOT EXISTS shop.events_raw (
-        event_time    DateTime('UTC'),
-        event_type    LowCardinality(String),
-        product_id    UInt64,
-        category_id   UInt64,
-        category_code LowCardinality(Nullable(String)),
-        brand         LowCardinality(Nullable(String)),
-        price         Decimal64(2),
-        user_id       UInt64,
-        user_session  Nullable(UUID)
-    ) ENGINE = MergeTree()
-    ORDER BY (event_type, user_id, event_time)
-    """
+    CREATE TABLE IF NOT EXISTS bronze.events_logs (
+        event_time     DateTime('UTC') COMMENT 'Время события',
+        user_id        UInt64 COMMENT 'Идентификатор пользователя',
+        product_id     UInt64 COMMENT 'Идентификатор товара',
+        category_id    UInt64 COMMENT 'Идентификатор категории',
+        event_type     LowCardinality(String) COMMENT 'Тип события',
+        category_code  LowCardinality(String) COMMENT 'Код категории товара',
+        brand          LowCardinality(String) COMMENT 'Бренд товара',
+        price          Decimal64(2) COMMENT 'Цена товара',
+        user_session   UUID COMMENT 'Идентификатор сессии',
+        _ingestion_time DateTime('UTC') DEFAULT now() COMMENT 'Время загрузки',
+        _source_system LowCardinality(String) COMMENT 'Имя исходного файла'
+    )
+    ENGINE = MergeTree()
+    PARTITION BY toYYYYMM(event_time)
+    ORDER BY (event_type, user_id)
+    COMMENT 'Бронзовый слой'
+    """,
 ]
 
 SILVER_DDL = [
+    "CREATE DATABASE IF NOT EXISTS silver",
+    "CREATE DATABASE IF NOT EXISTS dlq",
+    "CREATE DATABASE IF NOT EXISTS etl",
     """
-    CREATE TABLE IF NOT EXISTS shop.excluded_users (
+    CREATE TABLE IF NOT EXISTS silver.events_logs (
+        event_date     Date,
+        event_time     DateTime('UTC'),
+        user_id        UInt64,
+        product_id     UInt64,
+        category_id    UInt64,
+        event_type     LowCardinality(String),
+        category_code  LowCardinality(String),
+        brand          LowCardinality(String),
+        price          Decimal64(2),
+        user_session   UUID,
+        _processed_time DateTime('UTC') DEFAULT now(),
+        _source_system LowCardinality(String)
+    )
+    ENGINE = ReplacingMergeTree(_processed_time)
+    PARTITION BY toYYYYMM(event_date)
+    ORDER BY (event_type, user_id, product_id, event_time, user_session)
+    TTL _processed_time + INTERVAL 3 YEAR DELETE
+    COMMENT 'Очищенный слой'
+    """,
+    "CREATE TABLE IF NOT EXISTS dlq.events_logs AS bronze.events_logs",
+    """
+    CREATE TABLE IF NOT EXISTS silver.excluded_users (
         user_id UInt64,
         reason LowCardinality(String)
     ) ENGINE = MergeTree() ORDER BY user_id
     """,
     """
-    CREATE TABLE IF NOT EXISTS shop.products_dim (
+    CREATE TABLE IF NOT EXISTS silver.products_dim (
         product_id UInt64,
         category_id UInt64,
         category_code LowCardinality(String),
-        brand         LowCardinality(String)
-    ) ENGINE = ReplacingMergeTree()
-    ORDER BY product_id
+        brand LowCardinality(String)
+    ) ENGINE = ReplacingMergeTree() ORDER BY product_id
     """,
-    """
-    CREATE TABLE IF NOT EXISTS shop.events (
-        event_time    DateTime('UTC'),
-        event_type    LowCardinality(String),
-        product_id    UInt64,
-        category_id   UInt64,
-        category_code LowCardinality(String),
-        brand         LowCardinality(String),
-        price         Decimal64(2),
-        user_id       UInt64,
-        user_session  UUID
-    ) ENGINE = ReplacingMergeTree(event_time)
-    PARTITION BY toYYYYMM(event_time)
-    ORDER BY (event_type, user_id, event_time, product_id, user_session)
-    """
+]
+
+EMPTY_SESSION = "toUUID('00000000-0000-0000-0000-000000000000')"
+
+VALID_EVENT = f"""
+    b.event_time > toDateTime(0, 'UTC')
+    AND b.user_id > 0 AND b.product_id > 0 AND b.category_id > 0
+    AND b.user_session != {EMPTY_SESSION}
+    AND b._source_system != ''
+    AND lowerUTF8(trimBoth(b.event_type)) IN ('view', 'cart', 'purchase')
+    AND b.price >= 0
+    AND (lowerUTF8(trimBoth(b.event_type)) != 'purchase' OR b.price > 0)
+"""
+
+MOVING_TO_SILVER = [
+    f"""
+    CREATE MATERIALIZED VIEW IF NOT EXISTS etl.mv_bronze_to_silver_events_logs
+    TO silver.events_logs AS
+    SELECT
+        toDate(b.event_time) AS event_date,
+        b.event_time AS event_time,
+        b.user_id AS user_id,
+        b.product_id AS product_id,
+        b.category_id AS category_id,
+        lowerUTF8(trimBoth(b.event_type)) AS event_type,
+        coalesce(nullIf(lowerUTF8(trimBoth(b.category_code)), ''), 'unknown') AS category_code,
+        coalesce(nullIf(lowerUTF8(trimBoth(b.brand)), ''), 'unknown') AS brand,
+        b.price AS price,
+        b.user_session AS user_session,
+        now('UTC') AS _processed_time,
+        b._source_system AS _source_system
+    FROM bronze.events_logs AS b
+    WHERE {VALID_EVENT}
+    """,
+    f"""
+    CREATE MATERIALIZED VIEW IF NOT EXISTS etl.mv_bronze_to_dlq_events_logs
+    TO dlq.events_logs AS
+    SELECT
+        event_time, user_id, product_id, category_id, event_type, category_code,
+        brand, price, user_session, _ingestion_time, _source_system
+    FROM bronze.events_logs AS b
+    WHERE NOT ({VALID_EVENT})
+    """,
 ]
 
 GOLD_DDL = [
+    "CREATE DATABASE IF NOT EXISTS gold",
     """
-    CREATE TABLE IF NOT EXISTS shop.user_channels (
+    CREATE TABLE IF NOT EXISTS gold.user_channels (
         user_id          UInt64,
         acquisition_date Date,
         channel          LowCardinality(String)
     ) ENGINE = MergeTree() ORDER BY user_id
     """,
     """
-    CREATE TABLE IF NOT EXISTS shop.channel_spend (
+    CREATE TABLE IF NOT EXISTS gold.channel_spend (
         date              Date,
         channel           LowCardinality(String),
         spend             Float64,
@@ -111,7 +170,7 @@ GOLD_DDL = [
     ) ENGINE = MergeTree() ORDER BY (channel, date)
     """,
     """
-    CREATE TABLE IF NOT EXISTS shop.cohort_retention (
+    CREATE TABLE IF NOT EXISTS gold.cohort_retention (
         cohort       Date,
         month_index  UInt8,
         active_users UInt64,
@@ -122,127 +181,115 @@ GOLD_DDL = [
 
 def create_tables():
     client = get_client()
-    for q in BRONZE_DDL + SILVER_DDL + GOLD_DDL:
-        client.command(q)
+    for query in BRONZE_DDL + SILVER_DDL + MOVING_TO_SILVER + GOLD_DDL:
+        client.command(query)
     print("tables: ok (Bronze, Silver, Gold)", flush=True)
 
 
-# 2. Bronze Layer 
+# 2. Загрузка Bronze
 FILE_STRUCTURE = (
     "event_time String, event_type String, product_id UInt64, category_id UInt64, "
-    "category_code Nullable(String), brand Nullable(String), price Float64, user_id UInt64, user_session String"
+    "category_code Nullable(String), brand Nullable(String), price String, "
+    "user_id UInt64, user_session Nullable(String)"
 )
 
-INSERT_FROM_FILE_SQL = """
-INSERT INTO shop.events_raw
+INSERT_FROM_FILE_SQL = f"""
+INSERT INTO bronze.events_logs (
+    event_time, event_type, product_id, category_id, category_code, brand,
+    price, user_id, user_session, _source_system
+)
 SELECT
-    ifNull(parseDateTimeBestEffortOrNull(event_time, 'UTC'), toDateTime('1970-01-01', 'UTC')) AS event_time,
+    coalesce(parseDateTimeBestEffortOrNull(event_time, 'UTC'), toDateTime(0, 'UTC')),
     event_type,
     product_id,
     category_id,
-    nullIf(category_code, '')                  AS category_code,
-    nullIf(brand, '')                          AS brand,
-    toDecimal64(price, 2)                      AS price,
+    ifNull(category_code, ''),
+    ifNull(brand, ''),
+    toDecimal64OrDefault(price, 2, toDecimal64(-1, 2)),
     user_id,
-    toUUIDOrNull(user_session)                 AS user_session
-FROM file('{name}', 'CSVWithNames', '{structure}')
+    coalesce(toUUIDOrNull(ifNull(user_session, '')), {EMPTY_SESSION}),
+    _file
+FROM file(%(name)s, 'CSVWithNames', '{FILE_STRUCTURE}')
 """
 
+
 def load_csv():
-    client = get_client()
-    names = sorted(os.path.basename(f) for f in glob.glob(DATA_GLOB))
+    names = sorted({os.path.basename(path) for path in glob.glob(DATA_GLOB) if os.path.isfile(path)})
     if not names:
         raise SystemExit(f"Нет файлов по маске {DATA_GLOB}")
-    
-    client.command("TRUNCATE TABLE shop.events_raw")
+
+    client = get_client()
+    # Полная перезагрузка. Silver и DLQ наполняются при вставке в Bronze.
+    for table in ("bronze.events_logs", "silver.events_logs", "dlq.events_logs"):
+        client.command(f"TRUNCATE TABLE {table} SYNC")
     for name in names:
         print("loading", name, flush=True)
-        before = int(client.command("SELECT count() FROM shop.events_raw"))
-        client.command(INSERT_FROM_FILE_SQL.format(name=name, structure=FILE_STRUCTURE))
-        after = int(client.command("SELECT count() FROM shop.events_raw"))
-        print(f"  +{after - before:,} строк", flush=True)
+        client.command(INSERT_FROM_FILE_SQL, parameters={"name": name}, settings={"async_insert": 0})
 
-    print("events total:", f"{int(client.command('SELECT count() FROM shop.events_raw')):,}", flush=True)
+    total = client.command("SELECT count() FROM bronze.events_logs")
+    print("events total:", f"{int(total):,}", flush=True)
 
 
-# 3. Silver Layer 
-SILVER_LAYER_PIPELINE = {
-    'truncates' : [
-        "TRUNCATE TABLE shop.events",
-        "TRUNCATE TABLE shop.excluded_users",
-        "TRUNCATE TABLE shop.products_dim"
-    ],
-    'insertions' : [
-        # 1. Боты по частоте
-        """
-        INSERT INTO shop.excluded_users (user_id, reason)
-        SELECT DISTINCT user_id, 'high_daily_frequency' AS reason
-        FROM (
-            SELECT user_id, toDate(event_time) AS event_date, count() AS total_events
-            FROM shop.events_raw
-            GROUP BY user_id, event_date
-            HAVING total_events > 999
-        )
-        """,
-        # 2. Боты по скорости в сессии
-        """
-        INSERT INTO shop.excluded_users (user_id, reason)
-        SELECT DISTINCT 
-            user_id, 
-            'inhuman_session_speed' AS reason
-        FROM (
-            SELECT 
-                user_id,
-                dateDiff('second', min(event_time), max(event_time)) AS session_duration_sec,
-                count() AS events_in_session
-            FROM shop.events_raw
-            WHERE user_session IS NOT NULL
-            GROUP BY user_id, user_session 
-            HAVING events_in_session > 50 AND session_duration_sec < 60
-        )
-        """,
-        # 3. Справочник товаров (SCD Type 1)
-        """
-        INSERT INTO shop.products_dim
+# 3. Справочник товаров и правила аномальной активности
+SILVER_INSERTS = (
+    """
+    INSERT INTO silver.excluded_users (user_id, reason)
+    SELECT DISTINCT user_id, 'high_daily_frequency'
+    FROM (
+        SELECT user_id, toDate(event_time) AS event_date
+        FROM bronze.events_logs
+        WHERE user_id > 0 AND event_time > toDateTime(0, 'UTC')
+        GROUP BY user_id, event_date
+        HAVING count() > 1000
+    )
+    SETTINGS max_bytes_before_external_group_by = 1000000000
+    """,
+    f"""
+    INSERT INTO silver.excluded_users (user_id, reason)
+    SELECT DISTINCT user_id, 'inhuman_session_speed'
+    FROM (
+        SELECT user_id, user_session
+        FROM bronze.events_logs
+        WHERE user_id > 0 AND user_session != {EMPTY_SESSION} AND event_time > toDateTime(0, 'UTC')
+        GROUP BY user_id, user_session
+        HAVING count() > 50 AND dateDiff('second', min(event_time), max(event_time)) < 60
+    )
+    SETTINGS max_bytes_before_external_group_by = 1000000000
+    """,
+    """
+    INSERT INTO silver.products_dim (product_id, category_id, category_code, brand)
+    SELECT
+        product_id,
+        latest.1 AS category_id,
+        latest.2 AS category_code,
+        latest.3 AS brand
+    FROM (
         SELECT
             product_id,
-            argMax(category_id, event_time) AS category_id,
-            argMax(ifNull(category_code, 'unknown'), event_time) AS category_code,
-            argMax(ifNull(brand, 'unknown'), event_time) AS brand
-        FROM shop.events_raw
+            argMax(
+                tuple(category_id, category_code, brand),
+                tuple(event_time, category_id, category_code, brand)
+            ) AS latest
+        FROM silver.events_logs FINAL
         GROUP BY product_id
-        """,
-        # 4. Основная таблица событий
-        """
-        INSERT INTO shop.events
-        SELECT
-            event_time,
-            event_type,
-            product_id,
-            category_id,
-            ifNull(category_code, 'unknown') AS category_code,
-            ifNull(brand, 'unknown') AS brand,
-            price,
-            user_id,
-            user_session
-        FROM shop.events_raw
-        WHERE user_session IS NOT NULL
-          AND (event_type != 'purchase' OR price > 0)
-        """
-    ]
-}
+    )
+    SETTINGS max_bytes_before_external_group_by = 1000000000
+    """,
+)
+
 
 def build_silver_layer():
     client = get_client()
-    for stage_name, queries in SILVER_LAYER_PIPELINE.items():
-        print(f"--> Этап: {stage_name}...", flush=True)
-        for q in queries:
-            client.command(q)
+    for table in ("silver.excluded_users", "silver.products_dim"):
+        client.command(f"TRUNCATE TABLE {table}")
+    for query in SILVER_INSERTS:
+        client.command(query)
     print("Silver layer: завершен", flush=True)
+
 
 # 4. Gold Layer: Каналы
 USER_CHANNELS_SQL = """
-INSERT INTO shop.user_channels
+INSERT INTO gold.user_channels
 SELECT
     user_id,
     acquisition_date,
@@ -259,19 +306,20 @@ FROM (
         toDate(min(event_time)) AS acquisition_date,
         countIf(event_type = 'purchase' AND price > 0) > 0 AS buyer,
         (cityHash64(user_id, 'channel_salt') % 10000) / 10000 AS r
-    FROM shop.events FINAL
-    LEFT ANTI JOIN shop.excluded_users USING (user_id) -- Исключаем ботов
+    FROM silver.events_logs FINAL
+    LEFT ANTI JOIN silver.excluded_users USING (user_id)
     GROUP BY user_id
 )
+SETTINGS max_bytes_before_external_group_by = 1000000000
 """
 
 def build_user_channels():
     client = get_client()
-    client.command("TRUNCATE TABLE shop.user_channels")
+    client.command("TRUNCATE TABLE gold.user_channels")
     client.command(USER_CHANNELS_SQL)
     print("user_channels: ok", flush=True)
     print(client.query_df(
-        "SELECT channel, count() AS users FROM shop.user_channels "
+        "SELECT channel, count() AS users FROM gold.user_channels "
         "GROUP BY channel ORDER BY users DESC"
     ).to_string(index=False))
 
@@ -290,14 +338,19 @@ def build_channel_spend():
     client = get_client()
     rng = np.random.default_rng(SEED)
 
-    days = pd.date_range(
-        client.command("SELECT min(acquisition_date) FROM shop.user_channels"),
-        client.command("SELECT max(acquisition_date) FROM shop.user_channels"),
-        freq="D",
-    )
+    first_day, last_day = client.query(
+        "SELECT toDate(minOrNull(event_time)), toDate(maxOrNull(event_time)) "
+        "FROM silver.events_logs"
+    ).first_row
+    if first_day is None:
+        client.command("TRUNCATE TABLE gold.channel_spend")
+        print("channel_spend rows: 0", flush=True)
+        return
+
+    days = pd.date_range(first_day, last_day, freq="D")
     revenue = float(client.command(
-        "SELECT sum(toFloat64(price)) FROM shop.events FINAL " 
-        "LEFT ANTI JOIN shop.excluded_users USING (user_id) "
+        "SELECT sum(toFloat64(price)) FROM silver.events_logs FINAL "
+        "LEFT ANTI JOIN silver.excluded_users USING (user_id) "
         "WHERE event_type = 'purchase' AND price > 0"
     ))
     daily_budget = MARKETING_SHARE_OF_REVENUE * revenue / days.size
@@ -312,59 +365,68 @@ def build_channel_spend():
         }))
     df = pd.concat(rows, ignore_index=True)
 
-    client.command("TRUNCATE TABLE shop.channel_spend")
-    client.insert_df("shop.channel_spend", df)
+    client.command("TRUNCATE TABLE gold.channel_spend")
+    client.insert_df("gold.channel_spend", df)
     print("channel_spend rows:", len(df), flush=True)
 
 
 # 6. Gold Layer: Когорты
 COHORTS_SQL = """
-INSERT INTO shop.cohort_retention
-WITH cohorts AS (
-    SELECT user_id, toStartOfMonth(min(event_time)) AS cohort
-    FROM shop.events FINAL
-    LEFT ANTI JOIN shop.excluded_users USING (user_id)
+INSERT INTO gold.cohort_retention
+WITH monthly_activity AS (
+    SELECT
+        user_id,
+        toStartOfMonth(event_time) AS event_month,
+        max(event_type = 'purchase' AND price > 0) AS bought
+    FROM silver.events_logs FINAL
+    LEFT ANTI JOIN silver.excluded_users USING (user_id)
+    GROUP BY user_id, event_month
+), histories AS (
+    SELECT
+        min(event_month) AS cohort,
+        groupArray(tuple(event_month, bought)) AS activity
+    FROM monthly_activity
     GROUP BY user_id
 )
 SELECT
-    c.cohort AS cohort,
-    toUInt8(dateDiff('month', c.cohort, toStartOfMonth(e.event_time))) AS month_index,
-    uniqExact(e.user_id) AS active_users,
-    uniqExactIf(e.user_id, e.event_type = 'purchase' AND e.price > 0) AS buyers
-FROM shop.events AS e FINAL
-INNER JOIN cohorts AS c USING (user_id)
+    cohort,
+    toUInt8(dateDiff('month', cohort, month_activity.1)) AS month_index,
+    count() AS active_users,
+    sum(month_activity.2) AS buyers
+FROM histories
+ARRAY JOIN activity AS month_activity
 GROUP BY cohort, month_index
-SETTINGS max_bytes_before_external_group_by = 2000000000
+SETTINGS max_bytes_before_external_group_by = 1000000000
 """
 
 def build_cohorts():
     client = get_client()
-    client.command("TRUNCATE TABLE shop.cohort_retention")
+    client.command("TRUNCATE TABLE gold.cohort_retention")
     client.command(COHORTS_SQL)
     print("cohorts: ok", flush=True)
     print(client.query_df(
         "SELECT cohort, month_index, active_users, buyers "
-        "FROM shop.cohort_retention ORDER BY cohort, month_index LIMIT 15"
+        "FROM gold.cohort_retention ORDER BY cohort, month_index LIMIT 15"
     ).to_string(index=False))
 
 
-# 7. Gold Layer: View для Superset
+# 7. Аналитические представления Gold
 VIEWS = [
     """
-    CREATE OR REPLACE VIEW shop.v_channel_daily AS
+    CREATE OR REPLACE VIEW gold.v_channel_daily AS
     SELECT
         s.date AS date, s.channel AS channel,
         s.spend AS spend,
         s.gross_margin_rate AS gross_margin_rate,
         coalesce(u.new_users, 0) AS new_users
-    FROM shop.channel_spend AS s
+    FROM gold.channel_spend AS s
     LEFT JOIN (
         SELECT acquisition_date AS date, channel, count() AS new_users
-        FROM shop.user_channels GROUP BY date, channel
+        FROM gold.user_channels GROUP BY date, channel
     ) AS u USING (date, channel)
     """,
     """
-    CREATE OR REPLACE VIEW shop.v_cohort_retention AS
+    CREATE OR REPLACE VIEW gold.v_cohort_retention AS
     SELECT
         formatDateTime(r.cohort, '%Y-%m') AS cohort_month,
         r.cohort AS cohort,
@@ -374,14 +436,14 @@ VIEWS = [
         z.cohort_size AS cohort_size,
         r.active_users / z.cohort_size AS retention,
         r.buyers / z.cohort_size AS purchase_retention
-    FROM shop.cohort_retention AS r
+    FROM gold.cohort_retention AS r
     INNER JOIN (
         SELECT cohort, active_users AS cohort_size
-        FROM shop.cohort_retention WHERE month_index = 0
+        FROM gold.cohort_retention WHERE month_index = 0
     ) AS z USING (cohort)
     """,
     """
-    CREATE OR REPLACE VIEW shop.v_channel_unit_economics AS
+    CREATE OR REPLACE VIEW gold.v_channel_unit_economics AS
     SELECT
         c.channel AS channel,
         c.users AS users,
@@ -390,20 +452,20 @@ VIEWS = [
         r.revenue AS revenue,
         r.revenue * sp.avg_margin AS gross_margin,
         r.revenue * sp.avg_margin / c.users AS ltv,
-        (r.revenue * sp.avg_margin / c.users) / (sp.spend / c.users) AS ltv_cac,
+        (r.revenue * sp.avg_margin) / nullIf(sp.spend, 0) AS ltv_cac,
         r.buyers / c.users AS conversion_to_purchase,
         r.revenue * sp.avg_margin - sp.spend AS profit
-    FROM (SELECT channel, count() AS users FROM shop.user_channels GROUP BY channel) AS c
+    FROM (SELECT channel, count() AS users FROM gold.user_channels GROUP BY channel) AS c
     LEFT JOIN (
         SELECT channel, sum(spend) AS spend, avg(gross_margin_rate) AS avg_margin
-        FROM shop.channel_spend GROUP BY channel
+        FROM gold.channel_spend GROUP BY channel
     ) AS sp USING (channel)
     LEFT JOIN (
         SELECT uc.channel AS channel,
                sum(toFloat64(e.price)) AS revenue,
                uniqExact(e.user_id) AS buyers
-        FROM shop.events AS e FINAL 
-        INNER JOIN shop.user_channels AS uc USING (user_id)
+        FROM silver.events_logs AS e FINAL
+        INNER JOIN gold.user_channels AS uc USING (user_id)
         WHERE e.event_type = 'purchase' AND e.price > 0
         GROUP BY channel
     ) AS r USING (channel)
@@ -416,7 +478,7 @@ def build_views():
         client.command(q)
     print("views: ok", flush=True)
     print(client.query_df(
-        "SELECT * FROM shop.v_channel_unit_economics ORDER BY ltv_cac DESC"
+        "SELECT * FROM gold.v_channel_unit_economics ORDER BY ltv_cac DESC"
     ).to_string(index=False))
 
 
@@ -424,7 +486,7 @@ def build_views():
 STEPS = {
     "tables": create_tables,
     "load": load_csv,
-    "silver": build_silver_layer, 
+    "silver": build_silver_layer,
     "channels": build_user_channels,
     "spend": build_channel_spend,
     "cohorts": build_cohorts,
@@ -436,7 +498,7 @@ if __name__ == "__main__":
     unknown = [s for s in steps if s not in STEPS]
     if unknown:
         raise SystemExit(f"Неизвестные шаги: {unknown}. Доступны: {list(STEPS)}")
-    
+
     for s in steps:
         print(f"\n--- Запуск: {s} ---", flush=True)
         STEPS[s]()
